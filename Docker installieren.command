@@ -33,6 +33,7 @@ xcodebuild -project "$PROJECT" -scheme Docker -configuration Release \
     -destination "generic/platform=macOS" -derivedDataPath "$WORK/DerivedData" \
     MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
     CODE_SIGN_IDENTITY="-" CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM="" \
+    CLANG_ENABLE_CODE_COVERAGE=NO CLANG_COVERAGE_MAPPING=NO \
     OTHER_SWIFT_FLAGS="\$(inherited) -file-prefix-map $HOME=~" \
     OTHER_CFLAGS="\$(inherited) -ffile-prefix-map=$HOME=~" \
     build > "$HERE/build/xcodebuild.log" 2>&1
