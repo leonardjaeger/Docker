@@ -4,6 +4,13 @@ import Defaults
 /// Connects the DockerDoor dock to DockDoor's window preview panel.
 enum CustomDockPreviews {
     private static var refreshToken = UUID()
+    /// Preview waiting for the pointer to rest on an icon.
+    private static var pendingShow: DispatchWorkItem?
+    /// Window list/screenshot refresh for the current preview.
+    private static var fetchTask: Task<Void, Never>?
+    /// Pause before switching an already open preview to another app. Sweeping across
+    /// the dock then no longer captures every app's windows on the way.
+    private static let switchDelay: TimeInterval = 0.08
     /// Which side of the icon previews open on (DockDoor treats .cli as "above").
     static var placement: CustomDockPosition = .bottom
 
@@ -31,16 +38,39 @@ enum CustomDockPreviews {
 
     static func hide() {
         refreshToken = UUID()
+        cancelPending()
         coordinator?.hideWindow()
     }
 
+    private static func cancelPending() {
+        pendingShow?.cancel()
+        pendingShow = nil
+        fetchTask?.cancel()
+        fetchTask = nil
+    }
+
+    /// Shows the preview once the pointer has rested on the icon. Nothing is read or
+    /// captured for icons the pointer only passes over.
     /// - Parameter anchor: the hovered icon in screen coordinates (bottom-left origin).
     static func show(for tile: DockTile, anchor: CGRect, screen: NSScreen, isStillHovered: @escaping () -> Bool) {
+        cancelPending()
+        refreshToken = UUID()
         guard Defaults[.customDockShowPreviews], Defaults[.enableDockPreviews],
               let coordinator,
               !coordinator.windowSwitcherCoordinator.windowSwitcherActive
         else { return }
 
+        let delay = coordinator.isVisible ? switchDelay : max(0, TimeInterval(Defaults[.hoverWindowOpenDelay]))
+        let work = DispatchWorkItem {
+            pendingShow = nil
+            guard isStillHovered() else { return }
+            present(tile: tile, anchor: anchor, screen: screen, coordinator: coordinator, isStillHovered: isStillHovered)
+        }
+        pendingShow = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private static func present(tile: DockTile, anchor: CGRect, screen: NSScreen, coordinator: SharedPreviewWindowCoordinator, isStillHovered: @escaping () -> Bool) {
         guard tile.kind == .app, let pid = tile.pid, let app = NSRunningApplication(processIdentifier: pid) else {
             hide()
             return
@@ -79,14 +109,15 @@ enum CustomDockPreviews {
         refreshToken = token
         let appName = app.localizedName ?? tile.name
 
-        func present(_ windows: [WindowInfo], immediately: Bool) {
+        // The waiting already happened in show(); the coordinator must not delay again.
+        func present(_ windows: [WindowInfo]) {
             coordinator.showWindow(
                 appName: appName,
                 windows: windows,
                 mouseLocation: NSEvent.mouseLocation,
                 mouseScreen: screen,
                 dockItemElement: nil,
-                overrideDelay: immediately,
+                overrideDelay: true,
                 onWindowTap: { hide() },
                 bundleIdentifier: app.bundleIdentifier,
                 bypassDockMouseValidation: true,
@@ -96,24 +127,26 @@ enum CustomDockPreviews {
         }
 
         if !windows.isEmpty {
-            present(windows, immediately: false)
+            present(windows)
         }
 
-        Task.detached {
+        fetchTask = Task.detached(priority: .userInitiated) {
             var fresh: [WindowInfo] = []
             for instance in apps {
+                if Task.isCancelled { return }
                 if let found = try? await WindowUtil.getActiveWindows(of: instance) {
                     fresh.append(contentsOf: found)
                 }
             }
             fresh = filter(fresh, quartzMouse: quartzMouse)
             let freshWindows = fresh
+            if Task.isCancelled { return }
             await MainActor.run {
                 guard refreshToken == token, isStillHovered() else { return }
                 if coordinator.isVisible, coordinator.currentlyDisplayedPID == pid {
                     coordinator.mergeWindowsIfNeeded(pid, windows: freshWindows, dockPosition: .cli, bestGuessMonitor: screen)
                 } else if !freshWindows.isEmpty {
-                    present(freshWindows, immediately: false)
+                    present(freshWindows)
                 }
             }
         }

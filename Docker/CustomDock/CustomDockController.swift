@@ -1,6 +1,7 @@
 import Cocoa
 import Combine
 import Defaults
+import QuartzCore
 import SwiftUI
 
 final class CustomDockPanel: NSPanel {
@@ -37,6 +38,22 @@ final class CustomDockHostingView<Content: View>: NSHostingView<Content> {
     var onMouseUp: (() -> Void)?
     var onScroll: ((NSEvent) -> Bool)?
     var onKeyDown: ((NSEvent) -> Bool)?
+    var onMouseMoved: (() -> Void)?
+    private var moveTrackingArea: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if moveTrackingArea == nil {
+            let area = NSTrackingArea(rect: .zero, options: [.mouseMoved, .activeAlways, .inVisibleRect], owner: self, userInfo: nil)
+            addTrackingArea(area)
+            moveTrackingArea = area
+        }
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        onMouseMoved?()
+    }
 
     override func keyDown(with event: NSEvent) {
         if onKeyDown?(event) != true { super.keyDown(with: event) }
@@ -87,6 +104,12 @@ final class CustomDockController {
     private var lastMouse = CGPoint(x: -1, y: -1)
     private var lastActivity = Date()
     private static let fastInterval: TimeInterval = 1.0 / 60.0
+    /// Display-synced ticker (macOS 14+): follows the screen's refresh rate (up to 120 Hz)
+    /// instead of a 60 Hz timer that beats against the display and makes hovering stutter.
+    private var frameTicker: DockFrameTicker?
+    private var moveMonitor: Any?
+    /// Until then layout changes caused by the pointer are still animated (pointer entering/leaving).
+    private var magnifyEaseUntil = Date.distantPast
     private static let slowInterval: TimeInterval = 1.0 / 10.0
     private var cancellables: Set<AnyCancellable> = []
     private var defaultsTask: Task<Void, Never>?
@@ -142,6 +165,7 @@ final class CustomDockController {
         hostingView.onMouseUp = { [weak self] in self?.mouseUp() }
         hostingView.onScroll = { [weak self] event in self?.handleScroll(event) ?? false }
         hostingView.onKeyDown = { [weak self] event in self?.handleLetterKey(event) ?? false }
+        hostingView.onMouseMoved = { [weak self] in self?.pointerMoved() }
         self.hostingView = hostingView
         panel.contentView = hostingView
         panel.ignoresMouseEvents = true
@@ -187,6 +211,8 @@ final class CustomDockController {
         ) { [weak self] _ in
             self?.updatePanelFrame()
             self?.relayout()
+            // The display link belongs to a screen; rebuild it for the new configuration.
+            if let self, isFastTicking { scheduleTick(fast: true) }
         }
 
         spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -209,12 +235,30 @@ final class CustomDockController {
             }
         }
 
+        // Pointer moves over other apps update the dock right away instead of waiting for the next tick.
+        moveMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] _ in
+            self?.pointerMoved()
+        }
+
         scheduleTick(fast: true)
+    }
+
+    /// Called for every pointer move; only does work while the dock is being tracked closely.
+    private func pointerMoved() {
+        guard isFastTicking, drag == nil else { return }
+        trackPointer()
     }
 
     private func scheduleTick(fast: Bool) {
         mouseTimer?.invalidate()
+        mouseTimer = nil
+        frameTicker?.stop()
+        frameTicker = nil
         isFastTicking = fast
+        if fast, #available(macOS 14.0, *), let screen = dockScreen {
+            frameTicker = DockFrameTicker(screen: screen) { [weak self] in self?.tick() }
+            return
+        }
         let timer = Timer(timeInterval: fast ? Self.fastInterval : Self.slowInterval, repeats: true) { [weak self] _ in
             self?.tick()
         }
@@ -246,6 +290,10 @@ final class CustomDockController {
     func tearDown() {
         mouseTimer?.invalidate()
         mouseTimer = nil
+        frameTicker?.stop()
+        frameTicker = nil
+        if let moveMonitor { NSEvent.removeMonitor(moveMonitor) }
+        moveMonitor = nil
         defaultsTask?.cancel()
         cancellables.removeAll()
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
@@ -270,6 +318,8 @@ final class CustomDockController {
 
     deinit {
         mouseTimer?.invalidate()
+        frameTicker?.stop()
+        if let moveMonitor { NSEvent.removeMonitor(moveMonitor) }
         defaultsTask?.cancel()
     }
 
@@ -293,6 +343,7 @@ final class CustomDockController {
         updatePanelFrame()
         relayout()
         updateFullscreenState()
+        if isFastTicking { scheduleTick(fast: true) }
     }
 
     func setProfile(_ id: String?) {
@@ -384,7 +435,7 @@ final class CustomDockController {
         return edge.isVertical ? CGSize(width: size.height, height: size.width) : size
     }
 
-    private func relayout() {
+    private func relayout(animated: Bool = true) {
         let size = virtualSize
         guard size.width > 0 else { return }
         var appIDs = store.appTiles.map(\.id)
@@ -421,7 +472,10 @@ final class CustomDockController {
         )
         layoutV = layout
         let real = toReal(layout)
-        if real != ui.layout { ui.layout = real }
+        if real != ui.layout {
+            if ui.layoutAnimated != animated { ui.layoutAnimated = animated }
+            ui.layout = real
+        }
     }
 
     // MARK: - Coordinates
@@ -591,8 +645,12 @@ final class CustomDockController {
 
         let newMouseX: CGFloat? = inside && !isMenuOpen ? point.x : (isMenuOpen ? mouseX : nil)
         if newMouseX != mouseX {
+            // Entering or leaving eases the magnification in/out; moving along the dock follows the pointer directly.
+            if (newMouseX == nil) != (mouseX == nil) {
+                magnifyEaseUntil = Date().addingTimeInterval(0.18)
+            }
             mouseX = newMouseX
-            relayout()
+            relayout(animated: Date() < magnifyEaseUntil)
         }
 
         let hovered = inside ? layoutV.tileID(at: point, spacing: metrics.spacing) : nil
@@ -1255,5 +1313,36 @@ final class DockDragGhost {
         }, completionHandler: {
             panel.orderOut(nil)
         })
+    }
+}
+
+/// Calls `onFrame` once per display refresh of a screen (CADisplayLink, macOS 14+).
+final class DockFrameTicker: NSObject {
+    /// CADisplayLink; stored untyped because the class also has to exist on macOS 13.
+    private var link: AnyObject?
+    private let onFrame: () -> Void
+
+    @available(macOS 14.0, *)
+    init(screen: NSScreen, onFrame: @escaping () -> Void) {
+        self.onFrame = onFrame
+        super.init()
+        let link = screen.displayLink(target: self, selector: #selector(step))
+        link.add(to: .main, forMode: .common)
+        self.link = link
+    }
+
+    @objc private func step() {
+        onFrame()
+    }
+
+    func stop() {
+        if #available(macOS 14.0, *) {
+            (link as? CADisplayLink)?.invalidate()
+        }
+        link = nil
+    }
+
+    deinit {
+        stop()
     }
 }

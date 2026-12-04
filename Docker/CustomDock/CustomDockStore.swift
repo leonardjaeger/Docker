@@ -459,8 +459,28 @@ final class CustomDockStore: ObservableObject {
             NSWorkspace.shared.icon(for: .applicationBundle)
         }
         image.size = NSSize(width: 256, height: 256)
-        iconCache[key] = image
-        return image
+        let flat = Self.flattenedIcon(image)
+        iconCache[key] = flat
+        return flat
+    }
+
+    /// Renders an icon once into a single bitmap. A workspace icon holds many sizes; drawn
+    /// directly, every magnification step picks and resamples a representation again, which
+    /// made hovering the dock stutter. 384 px covers the largest magnified size (192 pt @2x).
+    static func flattenedIcon(_ image: NSImage, pixels: Int = 384) -> NSImage {
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(
+                  data: nil, width: pixels, height: pixels, bitsPerComponent: 8, bytesPerRow: 0,
+                  space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              )
+        else { return image }
+        context.interpolationQuality = .high
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+        image.draw(in: NSRect(x: 0, y: 0, width: pixels, height: pixels), from: .zero, operation: .sourceOver, fraction: 1)
+        NSGraphicsContext.restoreGraphicsState()
+        guard let cgImage = context.makeImage() else { return image }
+        return NSImage(cgImage: cgImage, size: image.size)
     }
 
     // MARK: - Workspace observation

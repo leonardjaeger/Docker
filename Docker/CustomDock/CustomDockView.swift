@@ -5,6 +5,11 @@ import UniformTypeIdentifiers
 
 final class CustomDockUIState: ObservableObject {
     @Published var layout: DockLayoutResult = .empty
+    /// False while the magnification simply follows the pointer: the icons then sit
+    /// exactly where the layout puts them instead of chasing it with a spring (that lag
+    /// made hovering feel sluggish). Structural changes (apps added, drag gaps,
+    /// pointer entering/leaving) stay animated.
+    @Published var layoutAnimated = true
     @Published var metrics = CustomDockMetrics(iconSize: 48, magnifiedSize: 88, magnification: true, mode: .floating)
     @Published var hoveredID: String?
     @Published var dropTargetID: String?
@@ -89,7 +94,7 @@ struct CustomDockView: View {
             y: ui.isHidden && ui.edge == .bottom ? metrics.hiddenOffset : 0
         )
         .opacity(ui.isHidden ? 0 : 1)
-        .animation(spring, value: ui.layout)
+        .animation(ui.layoutAnimated ? spring : nil, value: ui.layout)
         .animation(.easeInOut(duration: 0.25), value: ui.isHidden)
         .animation(.easeOut(duration: 0.12), value: ui.hoveredID)
     }
