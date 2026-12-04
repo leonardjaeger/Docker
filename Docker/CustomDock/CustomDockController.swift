@@ -96,6 +96,8 @@ final class CustomDockController {
     /// like the macOS Dock and only comes back when the pointer reaches the screen edge.
     private var isFullscreenSpace = false
     private var lastSpaceCheck = Date.distantPast
+    /// True while another app needs the bottom edge (Dropper's shelf bar): the dock stays hidden.
+    private var isSuppressed = false
 
     private var metrics = CustomDockController.currentMetrics()
     private var edge = Defaults[.customDockPosition]
@@ -297,6 +299,23 @@ final class CustomDockController {
         if store.profileID != id { store.profileID = id }
     }
 
+    func setSuppressed(_ suppressed: Bool) {
+        guard suppressed != isSuppressed else { return }
+        isSuppressed = suppressed
+        if suppressed {
+            stackController.close()
+            popoverController.close()
+            CustomDockPreviews.hide()
+            if isLetterMode { finishLetterNavigation(restoreFocus: false) }
+            isRevealed = false
+            ui.isHidden = true
+            lastKeepVisible = .distantPast
+        } else if !autoHideActive {
+            isRevealed = true
+            ui.isHidden = false
+        }
+    }
+
     private static func currentMetrics() -> CustomDockMetrics {
         CustomDockMetrics(
             iconSize: CGFloat(Defaults[.customDockIconSize]),
@@ -472,7 +491,7 @@ final class CustomDockController {
 
     /// Auto-hide applies when it is switched on, and always on a full-screen Space.
     private var autoHideActive: Bool {
-        Defaults[.customDockAutoHide] || isFullscreenSpace
+        Defaults[.customDockAutoHide] || isFullscreenSpace || isSuppressed
     }
 
     private func updateFullscreenState() {
@@ -490,7 +509,7 @@ final class CustomDockController {
             isRevealed = false
             ui.isHidden = true
             lastKeepVisible = .distantPast
-        } else if !Defaults[.customDockAutoHide] {
+        } else if !Defaults[.customDockAutoHide], !isSuppressed {
             isRevealed = true
             ui.isHidden = false
         }
@@ -520,12 +539,12 @@ final class CustomDockController {
             case .right: mouse.x >= sf.maxX - 1.5 && mouse.y >= sf.minY && mouse.y <= sf.maxY
             }
             let overDock = isRevealed && layout.contentRect.insetBy(dx: -4, dy: -8).contains(point)
-            let keep = atEdge || overDock || isMenuOpen || CustomDockPreviews.isMouseInPreview || drag != nil || stackController.isOpen || popoverController.isOpen
+            let keep = !isSuppressed && (atEdge || overDock || isMenuOpen || CustomDockPreviews.isMouseInPreview || drag != nil || stackController.isOpen || popoverController.isOpen)
             if keep { lastKeepVisible = Date() }
-            if !isRevealed, atEdge {
+            if !isRevealed, atEdge, !isSuppressed {
                 isRevealed = true
                 ui.isHidden = false
-            } else if isRevealed, !keep, Date().timeIntervalSince(lastKeepVisible) > 0.45 {
+            } else if isRevealed, !keep, isSuppressed || Date().timeIntervalSince(lastKeepVisible) > 0.45 {
                 isRevealed = false
                 ui.isHidden = true
             }

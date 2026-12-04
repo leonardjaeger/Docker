@@ -12,6 +12,13 @@ final class CustomDockManager {
     private var followScreenID: String?
     private var hotKey: GlobalHotKey?
     private var hotKeyTask: Task<Void, Never>?
+    private var dropperObservers: [NSObjectProtocol] = []
+    private var dropperQuitObserver: NSObjectProtocol?
+    /// Dropper's shelf bar sits at the bottom edge; the dock steps aside while it is open.
+    private var isDropperBarOpen = false
+
+    private static let dropperBarDidOpen = Notification.Name("de.leonardjaeger.Dropper.shelfBarDidOpen")
+    private static let dropperBarDidClose = Notification.Name("de.leonardjaeger.Dropper.shelfBarDidClose")
 
     init() {
         ProfileManager.ensureDefaultProfile()
@@ -30,6 +37,22 @@ final class CustomDockManager {
         ) { [weak self] _ in
             // Screens are reported slightly delayed after plugging in a display.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self?.rebuild() }
+        }
+
+        let distributed = DistributedNotificationCenter.default()
+        dropperObservers = [
+            distributed.addObserver(forName: Self.dropperBarDidOpen, object: nil, queue: .main) { [weak self] _ in
+                self?.setDropperBarOpen(true)
+            },
+            distributed.addObserver(forName: Self.dropperBarDidClose, object: nil, queue: .main) { [weak self] _ in
+                self?.setDropperBarOpen(false)
+            },
+        ]
+        dropperQuitObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            if app?.bundleIdentifier == "de.leonardjaeger.Dropper" { self?.setDropperBarOpen(false) }
         }
 
         let keys: [Defaults._AnyKey] = [.customDockDisplayMode, .customDockDisplayProfiles, .customDockAppSenseEnabled]
@@ -51,6 +74,10 @@ final class CustomDockManager {
         defaultsTask?.cancel()
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
         screenObserver = nil
+        dropperObservers.forEach { DistributedNotificationCenter.default().removeObserver($0) }
+        dropperObservers = []
+        if let dropperQuitObserver { NSWorkspace.shared.notificationCenter.removeObserver(dropperQuitObserver) }
+        dropperQuitObserver = nil
         controllers.values.forEach { $0.tearDown() }
         controllers.removeAll()
     }
@@ -94,6 +121,8 @@ final class CustomDockManager {
             }
         }
 
+        controllers.values.forEach { $0.setSuppressed(isDropperBarOpen) }
+
         if mode == .follow {
             startFollowing()
         } else {
@@ -107,6 +136,13 @@ final class CustomDockManager {
             appSense.stop()
         }
         DockerDoorLog.write("Docks: \(mode.title), \(controllers.count) Dock(s)")
+    }
+
+    private func setDropperBarOpen(_ open: Bool) {
+        guard open != isDropperBarOpen else { return }
+        isDropperBarOpen = open
+        DockerDoorLog.write(open ? "Dropper-Leiste offen: Dock ausgeblendet" : "Dropper-Leiste geschlossen")
+        controllers.values.forEach { $0.setSuppressed(open) }
     }
 
     private func registerHotKey(_ shortcut: DockLetterShortcut) {
