@@ -33,6 +33,8 @@ xcodebuild -project "$PROJECT" -scheme Docker -configuration Release \
     -destination "generic/platform=macOS" -derivedDataPath "$WORK/DerivedData" \
     MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
     CODE_SIGN_IDENTITY="-" CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM="" \
+    OTHER_SWIFT_FLAGS="\$(inherited) -file-prefix-map $HOME=~" \
+    OTHER_CFLAGS="\$(inherited) -ffile-prefix-map=$HOME=~" \
     build > "$HERE/build/xcodebuild.log" 2>&1
 STATUS=$?
 set -e
@@ -46,6 +48,18 @@ fi
 
 APP="$WORK/DerivedData/Build/Products/Release/$APP_NAME.app"
 [ -d "$APP" ] || { echo "Fehler: Die App wurde nicht gebaut."; exit 1; }
+
+# Keine lokalen Pfade (Benutzername, Ordner) in den Programmdateien: Debug-Symbole entfernen.
+echo "→ Entferne Debug-Pfade aus den Programmdateien …"
+while IFS= read -r -d '' BIN; do
+    if file "$BIN" | grep -q "Mach-O"; then strip -S "$BIN" 2>/dev/null || true; fi
+done < <(find "$APP" -type f -perm -u+x -print0)
+LEAKS="$(grep -rlaF "$HOME/" "$APP" 2>/dev/null | sed "s|$APP/||" | head -3 || true)"
+if [ -n "$LEAKS" ]; then
+    echo "  Hinweis: Noch lokale Pfade in: $LEAKS"
+else
+    echo "  Keine lokalen Pfade mehr enthalten."
+fi
 
 # Feste Signatur: macOS merkt sich Freigaben (Bedienungshilfen, Bildschirmaufnahme) je Signatur.
 KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
@@ -89,6 +103,9 @@ if [ -n "$SIGN_NAME" ]; then
     codesign --force --deep --sign "${SIGN_NAME}" --keychain "${KEYCHAIN}" --timestamp=none \
         --preserve-metadata=entitlements "$APP" \
         || echo "  Hinweis: Signieren fehlgeschlagen – Freigaben gelten dann nur bis zur nächsten Installation."
+else
+    # strip hat die Signatur von Xcode ungültig gemacht: ad hoc neu signieren.
+    codesign --force --deep --sign - --preserve-metadata=entitlements "$APP" || true
 fi
 
 DEST="/Applications"
