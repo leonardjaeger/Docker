@@ -524,7 +524,7 @@ final class CustomDockStore: ObservableObject {
         case .folder, .file:
             if let url = tile.url { NSWorkspace.shared.open(url) }
         case .trash:
-            NSWorkspace.shared.open(Self.trashURL)
+            openTrash()
         case .minimized:
             restoreMinimized(tile)
         case .group, .widget, .control, .spacer:
@@ -988,11 +988,37 @@ final class CustomDockStore: ObservableObject {
     }
 
     func emptyTrash() {
-        let script = NSAppleScript(source: "tell application \"Finder\" to empty trash")
-        var error: NSDictionary?
-        script?.executeAndReturnError(&error)
-        if let error { DebugLogger.log("CustomDock", details: "Empty trash failed: \(error)") }
-        refreshTrashState()
+        Self.runFinderScript("tell application \"Finder\" to empty trash") { [weak self] ok in
+            if !ok { DebugLogger.log("CustomDock", details: "Empty trash failed") }
+            self?.refreshTrashState()
+        }
+    }
+
+    /// Opens Finder's real Trash (all volumes and iCloud Drive), not just the ~/.Trash folder.
+    private func openTrash() {
+        Self.runFinderScript("tell application \"Finder\"\nopen trash\nactivate\nend tell") { ok in
+            if !ok { NSWorkspace.shared.open(Self.trashURL) }
+        }
+    }
+
+    /// Runs a short Finder AppleScript off the main thread, so a busy Finder never stalls the dock.
+    private static func runFinderScript(_ source: String, completion: @escaping (Bool) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            process.arguments = ["-e", source]
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            var ok = false
+            do {
+                try process.run()
+                process.waitUntilExit()
+                ok = process.terminationStatus == 0
+            } catch {
+                DebugLogger.log("CustomDock", details: "osascript failed: \(error)")
+            }
+            DispatchQueue.main.async { completion(ok) }
+        }
     }
 
     // MARK: - Trash
@@ -1002,10 +1028,31 @@ final class CustomDockStore: ObservableObject {
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".Trash")
     }
 
+    private static let trashQueue = DispatchQueue(label: "de.leonardjaeger.DockerDoor.trash", qos: .utility)
+
+    /// Checks off the main thread whether the trash holds anything. Only reads until the
+    /// first real entry, so a large trash costs nothing (it used to be listed in full every 5 s).
     private func refreshTrashState() {
-        let contents = (try? FileManager.default.contentsOfDirectory(atPath: Self.trashURL.path)) ?? []
-        let full = contents.contains { $0 != ".DS_Store" && $0 != ".localized" }
-        if full != trashIsFull { trashIsFull = full }
+        let path = Self.trashURL.path
+        Self.trashQueue.async { [weak self] in
+            var full = false
+            if let dir = opendir(path) {
+                while let entry = readdir(dir) {
+                    let name = withUnsafePointer(to: entry.pointee.d_name) {
+                        $0.withMemoryRebound(to: CChar.self, capacity: Int(NAME_MAX) + 1) { String(cString: $0) }
+                    }
+                    if name != ".", name != "..", name != ".DS_Store", name != ".localized" {
+                        full = true
+                        break
+                    }
+                }
+                closedir(dir)
+            }
+            DispatchQueue.main.async {
+                guard let self, full != self.trashIsFull else { return }
+                self.trashIsFull = full
+            }
+        }
     }
 
     // MARK: - Import from the macOS Dock

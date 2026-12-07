@@ -152,7 +152,7 @@ final class StackPanel: NSPanel {
     init() {
         super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         isFloatingPanel = true
-        level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.dockWindow)) + 1)
+        level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.dockWindow)) + 2)
         collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle]
         isOpaque = false
         backgroundColor = .clear

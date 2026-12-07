@@ -11,8 +11,24 @@ enum SystemDockHider {
         let shouldHide = Defaults[.customDockEnabled] && Defaults[.customDockHideSystemDock]
         if shouldHide {
             hide()
+            SystemDockWatcher.shared.start()
         } else {
+            SystemDockWatcher.shared.stop()
             restore()
+        }
+    }
+
+    /// The macOS Dock shows up although it should be hidden (full-screen apps, apps that hide
+    /// the Dock themselves, or a macOS hiccup). Re-applies the settings, or restarts the Dock if
+    /// they are still in place, so it goes back to auto-hide with the long delay.
+    static func rehide() {
+        guard Defaults[.customDockSystemDockHidden] else { return }
+        let intact = readBool("autohide") == true && (readDouble("autohide-delay") ?? 0) >= hiddenDelay
+        if intact {
+            restartDock()
+        } else {
+            DockerDoorLog.write("macOS-Dock-Einstellungen waren zurückgesetzt – werden neu gesetzt")
+            hide()
         }
     }
 
@@ -88,5 +104,92 @@ enum SystemDockHider {
         } catch {
             DebugLogger.log("SystemDockHider", details: "\(path) \(arguments.joined(separator: " ")) failed: \(error)")
         }
+    }
+}
+
+/// Watches whether the macOS Dock is visible on screen while it should be hidden.
+final class SystemDockWatcher {
+    static let shared = SystemDockWatcher()
+
+    private let queue = DispatchQueue(label: "de.leonardjaeger.DockerDoor.systemdock", qos: .utility)
+    private var timer: DispatchSourceTimer?
+    private var visibleSince: Date?
+    private var lastFix = Date.distantPast
+    private var recentFixes: [Date] = []
+
+    func start() {
+        queue.async { [self] in
+            guard timer == nil else { return }
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now() + 3, repeating: 1.5, leeway: .milliseconds(300))
+            timer.setEventHandler { [weak self] in self?.check() }
+            timer.resume()
+            self.timer = timer
+        }
+    }
+
+    func stop() {
+        queue.async { [self] in
+            timer?.cancel()
+            timer = nil
+            visibleSince = nil
+        }
+    }
+
+    private func check() {
+        guard let frame = Self.visibleDockFrame() else {
+            visibleSince = nil
+            return
+        }
+        let now = Date()
+        guard let since = visibleSince else {
+            visibleSince = now
+            DockerDoorLog.write("macOS-Dock sichtbar (\(Int(frame.minX)),\(Int(frame.minY)) \(Int(frame.width))×\(Int(frame.height)))")
+            return
+        }
+        // Visible for a moment (e.g. while macOS animates it away) is fine; staying is not.
+        guard now.timeIntervalSince(since) >= 1.4, now.timeIntervalSince(lastFix) > 8 else { return }
+        recentFixes = recentFixes.filter { now.timeIntervalSince($0) < 600 }
+        guard recentFixes.count < 5 else { return }
+        lastFix = now
+        recentFixes.append(now)
+        visibleSince = nil
+        DockerDoorLog.write("macOS-Dock bleibt sichtbar – wird wieder ausgeblendet")
+        DispatchQueue.main.async { SystemDockHider.rehide() }
+    }
+
+    /// Frame (CoreGraphics coordinates) of the macOS Dock bar if it is on screen.
+    private static func visibleDockFrame() -> CGRect? {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        let dockLevel = Int(CGWindowLevelForKey(.dockWindow))
+        let displays = activeDisplayBounds()
+        for info in list {
+            guard info[kCGWindowOwnerName as String] as? String == "Dock",
+                  info[kCGWindowLayer as String] as? Int == dockLevel,
+                  (info[kCGWindowAlpha as String] as? Double ?? 1) > 0.05,
+                  let dict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: dict as CFDictionary)
+            else { continue }
+            let thickness = min(rect.width, rect.height)
+            guard thickness >= 24, thickness <= 260, max(rect.width, rect.height) >= 80 else { continue }
+            // The bar counts as visible when it lies on a display, touching one of its edges.
+            for display in displays where display.intersects(rect) {
+                let inside = display.intersection(rect)
+                guard inside.width * inside.height >= rect.width * rect.height * 0.6 else { continue }
+                let touches = abs(rect.maxY - display.maxY) < 3 || abs(rect.minX - display.minX) < 3 || abs(rect.maxX - display.maxX) < 3
+                if touches { return rect }
+            }
+        }
+        return nil
+    }
+
+    private static func activeDisplayBounds() -> [CGRect] {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return [] }
+        return ids.prefix(Int(count)).map { CGDisplayBounds($0) }
     }
 }
