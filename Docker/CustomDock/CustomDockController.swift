@@ -109,9 +109,12 @@ final class CustomDockController {
     /// instead of a 60 Hz timer that beats against the display and makes hovering stutter.
     private var frameTicker: DockFrameTicker?
     private var moveMonitor: Any?
+    private var localMoveMonitor: Any?
     /// Until then layout changes caused by the pointer are still animated (pointer entering/leaving).
     private var magnifyEaseUntil = Date.distantPast
-    private static let slowInterval: TimeInterval = 1.0 / 10.0
+    /// Idle rate. Pointer moves near the dock switch to the fast rate right away (move monitors),
+    /// so this only has to catch the rest; 4 Hz instead of 10 Hz lets the Mac idle more.
+    private static let slowInterval: TimeInterval = 1.0 / 4.0
     private var cancellables: Set<AnyCancellable> = []
     private var defaultsTask: Task<Void, Never>?
     private var screenObserver: NSObjectProtocol?
@@ -240,15 +243,35 @@ final class CustomDockController {
         moveMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] _ in
             self?.pointerMoved()
         }
+        // Moves over Docker's own windows (settings, stacks) do not reach the global monitor.
+        localMoveMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved]) { [weak self] event in
+            self?.pointerMoved()
+            return event
+        }
 
         scheduleTick(fast: true)
     }
 
-    /// Called for every pointer move; only does work while the dock is being tracked closely.
+    /// Called for every pointer move. With the display-synced ticker the next frame handles the
+    /// pointer anyway; updating here as well laid out the whole dock several times per frame
+    /// (worst while Docker is the active app, e.g. after using its context menu).
     private func pointerMoved() {
-        guard isFastTicking, drag == nil else { return }
+        guard drag == nil else { return }
+        if !isFastTicking {
+            // Wake up from the idle rate as soon as the pointer comes near the dock.
+            guard pointerIsNearDock(NSEvent.mouseLocation) else { return }
+            lastActivity = Date()
+            scheduleTick(fast: true)
+            tick()
+            return
+        }
+        // The display link normally handles the pointer on the next frame; only step in when
+        // it has not ticked for a while.
+        if frameTicker != nil, CACurrentMediaTime() - lastTickTime < 0.02 { return }
         trackPointer()
     }
+
+    private var lastTickTime: CFTimeInterval = 0
 
     private func scheduleTick(fast: Bool) {
         mouseTimer?.invalidate()
@@ -258,14 +281,29 @@ final class CustomDockController {
         isFastTicking = fast
         if fast, #available(macOS 14.0, *), let screen = dockScreen {
             frameTicker = DockFrameTicker(screen: screen) { [weak self] in self?.tick() }
-            return
         }
+        // Always keep a timer as well. With the display link it is only a safety net: it does
+        // nothing while the link delivers frames, but takes over if macOS slows the link down or
+        // pauses it (before, the dock then froze with magnified icons).
         let timer = Timer(timeInterval: fast ? Self.fastInterval : Self.slowInterval, repeats: true) { [weak self] _ in
-            self?.tick()
+            guard let self else { return }
+            if frameTicker != nil, CACurrentMediaTime() - lastTickTime < 0.03 { return }
+            tick()
         }
         timer.tolerance = fast ? 0.002 : 0.03
         RunLoop.main.add(timer, forMode: .common)
         mouseTimer = timer
+    }
+
+    private func pointerIsNearDock(_ mouse: NSPoint) -> Bool {
+        guard let screen = dockScreen else { return false }
+        let sf = screen.frame
+        let reach = panelDepth + 90
+        return switch edge {
+        case .bottom: mouse.y - sf.minY < reach && mouse.x > sf.minX - 1 && mouse.x < sf.maxX + 1
+        case .left: mouse.x - sf.minX < reach && mouse.y > sf.minY - 1 && mouse.y < sf.maxY + 1
+        case .right: sf.maxX - mouse.x < reach && mouse.y > sf.minY - 1 && mouse.y < sf.maxY + 1
+        }
     }
 
     /// Picks the tick rate: fast while the pointer is near the dock or something is going on.
@@ -274,14 +312,8 @@ final class CustomDockController {
         let moved = mouse != lastMouse
         lastMouse = mouse
         var busy = drag != nil || isLetterMode || isMenuOpen || buttonReleasedAt != nil
-        if !busy, moved, let screen = dockScreen {
-            let sf = screen.frame
-            let reach = panelDepth + 90
-            busy = switch edge {
-            case .bottom: mouse.y - sf.minY < reach && mouse.x > sf.minX - 1 && mouse.x < sf.maxX + 1
-            case .left: mouse.x - sf.minX < reach && mouse.y > sf.minY - 1 && mouse.y < sf.maxY + 1
-            case .right: sf.maxX - mouse.x < reach && mouse.y > sf.minY - 1 && mouse.y < sf.maxY + 1
-            }
+        if !busy, moved {
+            busy = pointerIsNearDock(mouse)
         }
         if busy || isInside && moved { lastActivity = Date() }
         let wantFast = Date().timeIntervalSince(lastActivity) < 0.6
@@ -295,6 +327,8 @@ final class CustomDockController {
         frameTicker = nil
         if let moveMonitor { NSEvent.removeMonitor(moveMonitor) }
         moveMonitor = nil
+        if let localMoveMonitor { NSEvent.removeMonitor(localMoveMonitor) }
+        localMoveMonitor = nil
         defaultsTask?.cancel()
         cancellables.removeAll()
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
@@ -321,6 +355,7 @@ final class CustomDockController {
         mouseTimer?.invalidate()
         frameTicker?.stop()
         if let moveMonitor { NSEvent.removeMonitor(moveMonitor) }
+        if let localMoveMonitor { NSEvent.removeMonitor(localMoveMonitor) }
         defaultsTask?.cancel()
     }
 
@@ -539,10 +574,16 @@ final class CustomDockController {
     // MARK: - Pointer tracking
 
     private func tick() {
-        if Date().timeIntervalSince(lastSpaceCheck) > 0.5 { updateFullscreenState() }
+        let start = CACurrentMediaTime()
+        lastTickTime = start
+        // Space switches are reported by notification; polling is only the fallback.
+        if Date().timeIntervalSince(lastSpaceCheck) > 1.0 { updateFullscreenState() }
         trackPointer()
         adaptTickRate()
+        perf.frame(at: start, work: CACurrentMediaTime() - start, interacting: isInside, screen: dockScreen)
     }
+
+    private let perf = DockPerformanceLog()
 
     /// Auto-hide applies when it is switched on, and always on a full-screen Space.
     private var autoHideActive: Bool {
@@ -1328,6 +1369,9 @@ final class DockFrameTicker: NSObject {
         self.onFrame = onFrame
         super.init()
         let link = screen.displayLink(target: self, selector: #selector(step))
+        // Ask for the full refresh rate; otherwise macOS may run the link slower on ProMotion displays.
+        let maxRate = Float(max(60, screen.maximumFramesPerSecond))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: maxRate, preferred: maxRate)
         link.add(to: .main, forMode: .common)
         self.link = link
     }
@@ -1345,5 +1389,51 @@ final class DockFrameTicker: NSObject {
 
     deinit {
         stop()
+    }
+}
+
+/// Writes a short line to the log every few seconds while the pointer is over the dock:
+/// frames per second, the longest gap between two frames and how long the dock's own work took.
+/// Makes stutter visible in the log without extra tools.
+final class DockPerformanceLog {
+    private var windowStart: CFTimeInterval = 0
+    private var lastFrame: CFTimeInterval = 0
+    private var frames = 0
+    private var longestGap: CFTimeInterval = 0
+    private var slowFrames = 0
+    private var workTotal: CFTimeInterval = 0
+    private var workMax: CFTimeInterval = 0
+    private var lastWrite: CFTimeInterval = 0
+
+    func frame(at now: CFTimeInterval, work: CFTimeInterval, interacting: Bool, screen: NSScreen?) {
+        defer { lastFrame = now }
+        guard interacting else {
+            windowStart = 0
+            return
+        }
+        if windowStart == 0 {
+            windowStart = now
+            frames = 0; longestGap = 0; slowFrames = 0; workTotal = 0; workMax = 0
+            return
+        }
+        let gap = now - lastFrame
+        frames += 1
+        longestGap = max(longestGap, gap)
+        if gap > 0.025 { slowFrames += 1 }
+        workTotal += work
+        workMax = max(workMax, work)
+
+        let span = now - windowStart
+        guard span >= 3, now - lastWrite > 20 || slowFrames > frames / 10 else { return }
+        lastWrite = now
+        let fps = Double(frames) / span
+        let maxFPS = screen?.maximumFramesPerSecond ?? 0
+        let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled ? ", Stromsparmodus an" : ""
+        DockerDoorLog.write(String(
+            format: "Leistung: %.0f Bilder/s (Bildschirm max. %d%@), längste Pause %.0f ms, %d Ruckler, Dock-Arbeit Ø %.1f ms / max %.1f ms",
+            fps, maxFPS, lowPower, longestGap * 1000, slowFrames, workTotal / Double(max(frames, 1)) * 1000, workMax * 1000
+        ))
+        windowStart = now
+        frames = 0; longestGap = 0; slowFrames = 0; workTotal = 0; workMax = 0
     }
 }

@@ -61,10 +61,32 @@ enum CustomDockPreviews {
         else { return }
 
         let delay = coordinator.isVisible ? switchDelay : max(0, TimeInterval(Defaults[.hoverWindowOpenDelay]))
+        let action = {
+            present(tile: tile, anchor: anchor, screen: screen, coordinator: coordinator, isStillHovered: isStillHovered)
+        }
+        schedule(after: delay, waited: 0, lastMouse: NSEvent.mouseLocation, action: action, isStillHovered: isStillHovered)
+    }
+
+    /// Runs `action` once the pointer has come to rest on the icon. While it keeps sweeping
+    /// across the dock the preview waits (at most `maxRestWait`), because building a preview
+    /// blocks the main thread for ~100 ms and made the icons trail behind the pointer.
+    private static let maxRestWait: TimeInterval = 0.6
+    private static let restDistance: CGFloat = 3
+
+    private static func schedule(after delay: TimeInterval, waited: TimeInterval, lastMouse: NSPoint,
+                                 action: @escaping () -> Void, isStillHovered: @escaping () -> Bool)
+    {
         let work = DispatchWorkItem {
             pendingShow = nil
             guard isStillHovered() else { return }
-            present(tile: tile, anchor: anchor, screen: screen, coordinator: coordinator, isStillHovered: isStillHovered)
+            let mouse = NSEvent.mouseLocation
+            let moved = hypot(mouse.x - lastMouse.x, mouse.y - lastMouse.y)
+            let total = waited + delay
+            if moved > restDistance, total < maxRestWait {
+                schedule(after: 0.05, waited: total, lastMouse: mouse, action: action, isStillHovered: isStillHovered)
+                return
+            }
+            action()
         }
         pendingShow = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)

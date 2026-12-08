@@ -196,15 +196,18 @@ enum CustomDockLayoutEngine {
 
         var renderedStart: CGFloat
         if let mouseX, mouseX >= baseStart, mouseX <= baseStart + totalBase, totalRendered != totalBase {
-            // Keep the point under the pointer fixed.
+            // Keep the point under the pointer fixed. Each item's slot includes the gap after it,
+            // so the mapping stays continuous: the bar no longer slides along with the pointer
+            // across a gap and snaps back at the next icon (that made the whole dock wobble).
             var index = baseLefts.lastIndex(where: { $0 <= mouseX }) ?? 0
             index = min(index, elements.count - 1)
-            let fraction = min(1, max(0, (mouseX - baseLefts[index]) / baseWidths[index]))
+            let gap = index < elements.count - 1 ? spacing : 0
+            let fraction = min(1, max(0, (mouseX - baseLefts[index]) / (baseWidths[index] + gap)))
             var renderedBefore: CGFloat = 0
             for i in 0 ..< index {
                 renderedBefore += renderedWidths[i] + spacing
             }
-            renderedStart = mouseX - (renderedBefore + fraction * renderedWidths[index])
+            renderedStart = mouseX - (renderedBefore + fraction * (renderedWidths[index] + gap))
         } else if rightAligned {
             renderedStart = baseStart + totalBase - totalRendered
         } else {

@@ -69,6 +69,10 @@ final class CustomDockStore: ObservableObject {
     @Published private(set) var trashIsFull = false
 
     private var runningOrder: [pid_t] = []
+    /// Regular (Dock-visible) apps as of the last rebuild. Asking every running app for its
+    /// activation policy is a synchronous LaunchServices call; the 1.5 s minimized-window
+    /// check used to do that for every process on the main thread.
+    private var regularPIDs: Set<pid_t> = []
     private var iconCache: [String: NSImage] = [:]
     private var observers: [NSObjectProtocol] = []
     private var defaultsTask: Task<Void, Never>?
@@ -135,8 +139,9 @@ final class CustomDockStore: ObservableObject {
             self?.refreshMinimizedWindows()
         }
         minimizedTimer?.tolerance = 0.5
-        refreshMinimizedWindows(rebuildIfChanged: false)
         rebuild()
+        // Needs the app list from rebuild(); rebuilds again only if minimized windows exist.
+        refreshMinimizedWindows()
     }
 
     deinit {
@@ -158,6 +163,7 @@ final class CustomDockStore: ObservableObject {
             (runningOrder.firstIndex(of: lhs.processIdentifier) ?? Int.max) < (runningOrder.firstIndex(of: rhs.processIdentifier) ?? Int.max)
         }
         let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        regularPIDs = Set(running.map(\.processIdentifier))
 
         var usedPIDs = Set<pid_t>()
         var apps: [DockTile] = []
@@ -700,8 +706,8 @@ final class CustomDockStore: ObservableObject {
         }
         let ownPID = ProcessInfo.processInfo.processIdentifier
         var found: [WindowInfo] = []
-        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular && app.processIdentifier != ownPID {
-            found += WindowUtil.readCachedWindows(for: app.processIdentifier).filter { $0.isMinimized && !$0.isWindowlessApp }
+        for pid in regularPIDs where pid != ownPID {
+            found += WindowUtil.readCachedWindows(for: pid).filter { $0.isMinimized && !$0.isWindowlessApp }
         }
         // Keep the order in which windows were minimized: known ones first, new ones appended.
         let foundIDs = Set(found.map(\.id))

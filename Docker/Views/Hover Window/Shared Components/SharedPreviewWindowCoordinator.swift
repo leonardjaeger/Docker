@@ -350,7 +350,9 @@ final class SharedPreviewWindowCoordinator: NSPanel {
         }
 
         let finalFrame = CGRect(origin: position, size: newHoverWindowSize)
-        applyWindowFrame(finalFrame, animated: true, dockPositionOverride: dockPositionOverride)
+        // Docker: slide in only when the preview appears. Switching between apps used to animate
+        // the window frame every time, re-laying out the whole preview on each animation frame.
+        applyWindowFrame(finalFrame, animated: !isVisible, dockPositionOverride: dockPositionOverride)
         previousHoverWindowOrigin = position
     }
 

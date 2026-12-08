@@ -130,7 +130,7 @@ struct CustomDockView: View {
                 shape.strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5)
             }
         }
-        .shadow(color: .black.opacity(material == .clear ? 0 : 0.22), radius: 10, y: 3)
+        .modifier(BarShadow(enabled: material != .clear && material != .liquidGlass))
     }
 
     @ViewBuilder
@@ -177,6 +177,8 @@ struct CustomDockView: View {
             isDropTarget: ui.dropTargetID == tile.id || ui.letterSelectionID == tile.id,
             isLaunching: store.launchingIDs.contains(tile.id)
         )
+        // Icons whose size did not change are not redrawn while the pointer moves.
+        .equatable()
         .frame(width: frame.width, height: frame.height)
         .overlay(alignment: .topTrailing) {
             if showBadges, let badge = badgeMonitor.badge(for: tile) {
@@ -229,6 +231,20 @@ struct CustomDockView: View {
             return true
         case .file, .widget, .control, .spacer, .minimized:
             return false
+        }
+    }
+}
+
+/// Drop shadow under the bar. Not used for Liquid Glass: the glass draws its own edge, and a
+/// soft shadow around a view whose size changes every frame costs an extra render pass each time.
+private struct BarShadow: ViewModifier {
+    let enabled: Bool
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.shadow(color: .black.opacity(0.22), radius: 10, y: 3)
+        } else {
+            content
         }
     }
 }
@@ -335,7 +351,7 @@ private struct NameLabel: View {
     }
 }
 
-struct DockTileView: View {
+struct DockTileView: View, Equatable {
     let tile: DockTile
     let icon: NSImage
     let size: CGFloat
@@ -346,21 +362,37 @@ struct DockTileView: View {
     let isDropTarget: Bool
     let isLaunching: Bool
 
+    static func == (lhs: DockTileView, rhs: DockTileView) -> Bool {
+        lhs.tile == rhs.tile && lhs.icon === rhs.icon && lhs.size == rhs.size && lhs.baseSize == rhs.baseSize
+            && lhs.indicatorStyle == rhs.indicatorStyle && lhs.indicatorOffset == rhs.indicatorOffset
+            && lhs.edge == rhs.edge && lhs.isDropTarget == rhs.isDropTarget && lhs.isLaunching == rhs.isLaunching
+    }
+
     var body: some View {
-        TimelineView(.animation(minimumInterval: nil, paused: !isLaunching)) { context in
-            Image(nsImage: icon)
-                .resizable()
-                .interpolation(.high)
-                .aspectRatio(contentMode: .fit)
-                .brightness(isDropTarget ? 0.12 : 0)
-                .scaleEffect(isDropTarget ? 1.12 : 1)
-                .animation(.spring(response: 0.25, dampingFraction: 0.7), value: isDropTarget)
-                .opacity(tile.isHidden ? 0.55 : 1)
-                .offset(bounceOffset(at: context.date))
+        Group {
+            // The timeline only exists while the app bounces; a paused one still costs work on every frame.
+            if isLaunching {
+                TimelineView(.animation) { context in
+                    iconImage.offset(bounceOffset(at: context.date))
+                }
+            } else {
+                iconImage
+            }
         }
         .background(cardBackground)
         .overlay(alignment: indicatorAlignment) { runningDot }
         .contentShape(Rectangle())
+    }
+
+    private var iconImage: some View {
+        Image(nsImage: icon)
+            .resizable()
+            .interpolation(.high)
+            .aspectRatio(contentMode: .fit)
+            .brightness(isDropTarget ? 0.12 : 0)
+            .scaleEffect(isDropTarget ? 1.12 : 1)
+            .animation(.spring(response: 0.25, dampingFraction: 0.7), value: isDropTarget)
+            .opacity(tile.isHidden ? 0.55 : 1)
     }
 
     /// Launch bounce, always away from the screen edge.

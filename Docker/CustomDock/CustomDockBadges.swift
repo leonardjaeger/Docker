@@ -72,13 +72,25 @@ final class DockBadgeMonitor: ObservableObject {
         }
     }
 
+    /// Path → standardised path. The dock asks for every icon on every frame while the
+    /// pointer moves; standardising a URL each time was measurably expensive.
+    private var standardizedPaths: [String: String] = [:]
+
+    private func key(for path: String) -> String {
+        if let cached = standardizedPaths[path] { return cached }
+        let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
+        standardizedPaths[path] = standardized
+        return standardized
+    }
+
     func badge(for tile: DockTile) -> String? {
+        guard !badges.isEmpty else { return nil }
         switch tile.kind {
         case .app:
             guard let url = tile.url else { return nil }
-            return badges[url.standardizedFileURL.path]
+            return badges[key(for: url.path)]
         case .group:
-            let labels = tile.members.compactMap { badges[URL(fileURLWithPath: $0.path).standardizedFileURL.path] }
+            let labels = tile.members.compactMap { badges[key(for: $0.path)] }
             guard !labels.isEmpty else { return nil }
             let numbers = labels.compactMap { Int($0) }
             return numbers.count == labels.count ? String(numbers.reduce(0, +)) : "•"

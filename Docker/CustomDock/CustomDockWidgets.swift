@@ -91,10 +91,17 @@ private struct VolumeOverlay: View {
 
 private struct ClockTileContent: View {
     let unit: CGFloat
+
+    private static var minuteStart: Date {
+        Calendar.current.dateInterval(of: .minute, for: .now)?.start ?? .now
+    }
+
     @Default(.customDockClockStyle) private var style
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
+        // The digital clock only shows minutes: one update per minute (aligned to the full
+        // minute) instead of every second. The analog clock keeps its second hand.
+        TimelineView(.periodic(from: Self.minuteStart, by: style == .digital ? 60 : 1)) { context in
             switch style {
             case .digital:
                 ZStack {

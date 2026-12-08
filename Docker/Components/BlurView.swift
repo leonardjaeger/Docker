@@ -112,10 +112,20 @@ struct LiquidGlassRepresentable: NSViewRepresentable {
         container.glassVariant = variant
         container.updateCornerRadius()
         container.applyGlassOpacity()
+        // Formerly done by the first updateNSView, which now skips unchanged values.
+        container.applyGlassVariant()
+        container.applyBackdropOverrides()
         return container
     }
 
     func updateNSView(_ container: LiquidGlassContainerView, context: Context) {
+        // SwiftUI calls this on every frame while the dock magnifies. Re-applying the values
+        // each time re-set the backdrop filters, so macOS recomputed the whole glass on every
+        // frame (extreme lag and artefacts, worst over full-screen apps). Only apply real changes.
+        guard container.glassOpacity != glassOpacity || container.tintOpacity != tintOpacity
+            || container.blurRadius != blurRadius || container.saturation != saturation
+            || container.cornerRadius != cornerRadius || container.glassVariant != variant
+        else { return }
         container.glassOpacity = glassOpacity
         container.tintOpacity = tintOpacity
         container.blurRadius = blurRadius
